@@ -273,1022 +273,295 @@ ggplot(meta.beta, aes(x = norm.sXBP1, y = norm.INS, color=sex)) +
   scale_color_manual(values=scales)+
   theme_classic() 
 
-## Statistical test of transcriptome-wide association with sXBP1,  donor effect as random effect, restricted to cells with higher than median expression of sXBP1
-
-# model:
-#gene_expression ~ norm.sXBP1 * sex +
-#                  condition * sex +
-#                  (1 | donor)
 
 
-library(Seurat)
-library(Matrix)
-library(dplyr)
-library(lme4)
-library(lmerTest)
+## Statistical test of transcriptome-wide association with sXBP1, per donor average and shifted
+## =====================================================================================
+## Panel a: the sXBP1-associated programme is shared between female and male beta cells
+##
+## Question: in GoT beta cells, does each gene change with sXBP1 in the same way in
+## female and male donors?
+##
+## Steps
+##   1. sXBP1 per cell, relative to total UMIs: log1p(sXBP1 / nCount * 1e4)
+##      (option: relative to non-INS UMIs, cfg$normalisation = "noINS")
+##   2. Within each sample (donor x time point), the slope of every gene's expression on
+##      sXBP1, adjusted for sequencing depth; sXBP1 is standardised within the sample,
+##      so a slope is the change in log expression per SD of sXBP1
+##   3. Per donor: cell-weighted average of its samples (0 h, 12 h, 48 h)
+##   4. Remove the global shift of highly expressed genes (median slope within detection deciles)
+##   5. Donor-level limma: shared association (average of the sexes) and male minus female
+##   6. Plot female vs male mean slopes; annotate agreement statistics
+##   7. Optional: the same comparison in bulk islets (thapsigargin time course, 12 donors)
+##
+## Requirements: SeuratObject (or Seurat), Matrix, limma, ggplot2, ggrepel
+## Input: a Seurat object of GoT beta cells with meta.data columns
+##        sXBP1, uXBP1, donor, sex ("female"/"male"), sample, condition, nCount_RNA, nFeature_RNA
+## =====================================================================================
+suppressPackageStartupMessages({ library(SeuratObject); library(Matrix); library(limma); library(ggplot2); library(ggrepel) })
 
-# ============================================================
-# SET OBJECT
-# ============================================================
+cfg <- list(
+  seurat_object = "Beta",                     # name of the Seurat object in your session
+  assay         = "RNA",
+  conditions    = c("0h_Tg", "12h_Tg", "48h_Tg"),  # samples used for the slopes (0 h included: some cells are already stressed)
+  normalisation = "total",                    # "total" (standard: total UMIs) or "noINS" (non-INS UMIs)
+  min_pct       = 0.10,                       # genes detected in >= 10% of beta cells
+  fdr           = 0.05,
+  label_genes   = c("CEBPB", "EIF4EBP1", "DDIT4", "RIMS2", "NRXN1", "PAM"),
+  bulk_counts   = NULL,                       # optional: bulk count table (genes x samples "Donor_4h_Tg_1"), e.g. "reads.csv"
+  bulk_sex      = NULL,                       # optional: table with columns Donor, Sex, e.g. "qPCR_sXBP1_INS_long_format.csv"
+  out_dir       = "panel_a"
+)
+if (exists("cfg_override")) cfg <- modifyList(cfg, cfg_override)
+dir.create(cfg$out_dir, showWarnings = FALSE)
+EXCLUDE <- c("XBP1", "XIST", "TSIX", "RPS4Y1", "ZFY", "TBL1Y", "USP9Y", "DDX3Y", "UTY", "NLGN4Y", "KDM5D",
+             "EIF1AY", "LINC00278", "TTTY14", "TTTY10", "PRKY", "TXLNGY")   # XBP1 itself and sex-chromosome-limited genes
 
-seu <- Beta
+# -------------------------------------------------------------------------------------
+# 1. Counts and per-cell sXBP1
+# -------------------------------------------------------------------------------------
+seu <- get(cfg$seurat_object)
+lyr <- SeuratObject::Layers(seu[[cfg$assay]])
+if ("counts" %in% lyr) {
+  counts <- SeuratObject::LayerData(seu, assay = cfg$assay, layer = "counts")
+} else {                                       # rebuild counts from log-normalised data if needed
+  X <- SeuratObject::LayerData(seu, assay = cfg$assay, layer = "data"); dn <- dimnames(X)
+  X@x <- expm1(X@x); X <- X %*% Diagonal(x = seu$nCount_RNA / 1e4); X@x <- round(X@x); counts <- drop0(X); dimnames(counts) <- dn
+}
+meta <- seu@meta.data
+meta$INS_counts <- as.numeric(counts["INS", rownames(meta)])
+meta$lib_noINS  <- meta$nCount_RNA - meta$INS_counts
+meta$lib_use    <- if (cfg$normalisation == "noINS") meta$lib_noINS else meta$nCount_RNA   # library size used for sXBP1 and genes
+meta$sX_rel     <- log1p(meta$sXBP1 / meta$lib_use * 1e4)
 
+pct <- Matrix::rowMeans(counts > 0)
+genes <- names(pct)[pct >= cfg$min_pct]
+counts <- counts[genes, rownames(meta)]
+det_bin <- cut(pct[genes], unique(quantile(pct[genes], 0:10 / 10)), include.lowest = TRUE, labels = FALSE)
+cat("cells:", ncol(counts), "| genes detected in >=", 100 * cfg$min_pct, "% of cells:", length(genes), "\n")
 
-# ============================================================
-# MIXED-EFFECT MODEL
-#
-# Model:
-#
-# gene_expression ~ norm.sXBP1 * sex +
-#                   condition * sex +
-#                   (1 | donor)
-#
-# Female = reference sex
-#
-# quantile_cutoff:
-#   0.50 = upper 50% (above pooled median)
-#   0.60 = upper 40%
-#   0.70 = upper 30%
-#
-# Expression:
-#   Seurat RNA "data" layer
-#   log-normalized expression
-#
-# NO rank transformation
-# NO scaling of genes
-# NO scaling of sXBP1
-# ============================================================
+# -------------------------------------------------------------------------------------
+# 2. Within-sample slopes for all genes at once
+#    expression = log1p(count / library size * 1e4); both expression and sXBP1 are
+#    residualised on log UMIs and log genes per cell; sXBP1 is then scaled to SD 1
+# -------------------------------------------------------------------------------------
+sample_slopes <- function(C, lib, nf, x) {
+  Y  <- log1p(as.matrix(Matrix::t(C)) / lib * 1e4)                 # cells x genes
+  Z  <- cbind(1, log(lib) - mean(log(lib)), log(nf) - mean(log(nf)))
+  q  <- qr(Z)
+  R  <- qr.resid(q, Y)
+  xr <- qr.resid(q, x); xr <- (xr - mean(xr)) / sd(xr)
+  drop(crossprod(xr, R)) / sum(xr^2)                                # slope per SD of sXBP1
+}
+tr <- meta[meta$condition %in% cfg$conditions, ]
+slopes <- lapply(split(rownames(tr), tr$sample), function(cells) {
+  m <- tr[cells, ]
+  list(donor = as.character(m$donor[1]), sex = as.character(m$sex[1]), n = nrow(m),
+       b = sample_slopes(counts[, cells, drop = FALSE], m$lib_use, m$nFeature_RNA, m$sX_rel))
+})
+cat("samples:", length(slopes), "| normalisation:", cfg$normalisation, "\n")
 
-run_high_sXBP1_mixed <- function(
-    seu,
-    quantile_cutoff = 0.50,
-    assay = "RNA",
-    layer = "data",
-    min_pct = 0.05,
-    genes = NULL,
-    n_cores = 1,
-    verbose_every = 250
-) {
-  
-  
-  # ==========================================================
-  # 1. Metadata
-  # ==========================================================
-  
-  meta <- seu@meta.data
-  
-  
-  # ==========================================================
-  # 2. Define high-sXBP1 cutoff
-  # ==========================================================
-  
-  sx_cutoff <- quantile(
-    meta$norm.sXBP1,
-    probs = quantile_cutoff,
-    na.rm = TRUE,
-    names = FALSE
-  )
-  
-  
-  # ==========================================================
-  # 3. Keep cells ABOVE cutoff
-  # ==========================================================
-  
-  cells_high <- rownames(meta)[
-    meta$norm.sXBP1 > sx_cutoff
-  ]
-  
-  meta_high <- meta[
-    cells_high,
-    ,
-    drop = FALSE
-  ]
-  
-  
-  # ==========================================================
-  # 4. Prepare factors
-  # ==========================================================
-  
-  # ---- Sex ----
-  
-  meta_high$sex_model <- factor(
-    meta_high$sex
-  )
-  
-  # Female is reference
-  meta_high$sex_model <- relevel(
-    meta_high$sex_model,
-    ref = "female"
-  )
-  
-  
-  # ---- Donor ----
-  
-  meta_high$donor_model <- factor(
-    meta_high$donor
-  )
-  
-  
-  # ---- Condition ----
-  
-  meta_high$condition_model <- factor(
-    meta_high$condition
-  )
-  
-  
-  # 0h_Tg the reference condition
-  
-  meta_high$condition_model <- relevel(
-    meta_high$condition_model,
-    ref = "0h_Tg"
-  )
-  
-  # ==========================================================
-  # 5. Get normalized RNA expression
-  # ==========================================================
-  
-  expr <- LayerData(
-    seu,
-    assay = assay,
-    layer = layer
-  )
-  
-  expr <- expr[
-    ,
-    rownames(meta_high),
-    drop = FALSE
-  ]
-  
-  # ==========================================================
-  # 6. Gene filtering
-  # ==========================================================
-  
-  pct_expressed <- Matrix::rowMeans(
-    expr > 0
-  )
-  
-  genes_keep <- names(pct_expressed)[
-    pct_expressed >= min_pct
-  ]
-  
-  
-  # Optional specific gene list
-  if (!is.null(genes)) {
-    
-    genes_keep <- intersect(
-      genes_keep,
-      genes
-    )
-  }
-  
-  
-  expr <- expr[
-    genes_keep,
-    ,
-    drop = FALSE
-  ]
-  
-  
-  # ==========================================================
-  # 7. FIT ONE GENE
-  # ==========================================================
-  
-  fit_one_gene <- function(i) {
-    
-    gene <- genes_keep[i]
-    
-    
-    # --------------------------------------------------------
-    # Expression vector
-    # --------------------------------------------------------
-    
-    y <- as.numeric(
-      expr[
-        gene,
-        ,
-        drop = TRUE
-      ]
-    )
-    
-    
-    # --------------------------------------------------------
-    # Skip invariant genes
-    # --------------------------------------------------------
-    
-    if (
-      length(unique(y)) < 2 ||
-      is.na(sd(y)) ||
-      sd(y) == 0
-    ) {
-      
-      return(
-        data.frame(
-          
-          gene = gene,
-          
-          female_slope = NA_real_,
-          female_SE = NA_real_,
-          female_p = NA_real_,
-          
-          male_slope = NA_real_,
-          male_SE = NA_real_,
-          male_p = NA_real_,
-          
-          male_minus_female = NA_real_,
-          interaction_SE = NA_real_,
-          interaction_p = NA_real_,
-          
-          pct_expressed =
-            as.numeric(pct_expressed[gene]),
-          
-          singular = NA,
-          convergence_warning = NA,
-          model_failed = TRUE
-        )
-      )
-    }
-    
-    
-    # --------------------------------------------------------
-    # Model dataframe
-    # --------------------------------------------------------
-    
-    model_df <- meta_high
-    
-    # IMPORTANT:
-    # original Seurat log-normalized expression
-    model_df$gene_expression <- y
-    
-    
-    # --------------------------------------------------------
-    # Fit mixed model
-    # --------------------------------------------------------
-    
-    fit <- tryCatch(
-      
-      lmerTest::lmer(
-        
-        gene_expression ~
-          
-          norm.sXBP1 * sex_model +
-          
-          condition_model * sex_model +
-          
-          (1 | donor_model),
-        
-        data = model_df,
-        
-        REML = TRUE,
-        
-        control = lme4::lmerControl(
-          optimizer = "bobyqa",
-          optCtrl = list(
-            maxfun = 100000
-          )
-        )
-      ),
-      
-      error = function(e) {
-        NULL
-      }
-    )
-    
-    
-    # --------------------------------------------------------
-    # Model failure
-    # --------------------------------------------------------
-    
-    if (is.null(fit)) {
-      
-      return(
-        data.frame(
-          
-          gene = gene,
-          
-          female_slope = NA_real_,
-          female_SE = NA_real_,
-          female_p = NA_real_,
-          
-          male_slope = NA_real_,
-          male_SE = NA_real_,
-          male_p = NA_real_,
-          
-          male_minus_female = NA_real_,
-          interaction_SE = NA_real_,
-          interaction_p = NA_real_,
-          
-          pct_expressed =
-            as.numeric(pct_expressed[gene]),
-          
-          singular = NA,
-          convergence_warning = TRUE,
-          model_failed = TRUE
-        )
-      )
-    }
-    
-    
-    # ========================================================
-    # 8. Fixed effects
-    # ========================================================
-    
-    beta <- lme4::fixef(fit)
-    
-    beta_names <- names(beta)
-    
-    
-    # --------------------------------------------------------
-    # Female slope
-    #
-    # Because female is reference:
-    #
-    # female slope = coefficient for norm.sXBP1
-    # --------------------------------------------------------
-    
-    female_slope <- unname(
-      beta["norm.sXBP1"]
-    )
-    
-    
-    # --------------------------------------------------------
-    # Find sex interaction term
-    # --------------------------------------------------------
-    
-    interaction_name <- grep(
-      "norm.sXBP1:sex_modelmale|sex_modelmale:norm.sXBP1",
-      beta_names,
-      value = TRUE
-    )
-    
-    
-    if (length(interaction_name) != 1) {
-      
-      return(
-        data.frame(
-          
-          gene = gene,
-          
-          female_slope =
-            female_slope,
-          
-          female_SE = NA_real_,
-          female_p = NA_real_,
-          
-          male_slope = NA_real_,
-          male_SE = NA_real_,
-          male_p = NA_real_,
-          
-          male_minus_female = NA_real_,
-          interaction_SE = NA_real_,
-          interaction_p = NA_real_,
-          
-          pct_expressed =
-            as.numeric(pct_expressed[gene]),
-          
-          singular =
-            lme4::isSingular(
-              fit,
-              tol = 1e-4
-            ),
-          
-          convergence_warning = TRUE,
-          model_failed = TRUE
-        )
-      )
-    }
-    
-    
-    # --------------------------------------------------------
-    # Male - female difference
-    # --------------------------------------------------------
-    
-    delta <- unname(
-      beta[
-        interaction_name
-      ]
-    )
-    
-    
-    # --------------------------------------------------------
-    # Male slope
-    #
-    # male = female + interaction
-    # --------------------------------------------------------
-    
-    male_slope <-
-      female_slope +
-      delta
-    
-    
-    # ========================================================
-    # 9. FEMALE SLOPE TEST
-    # ========================================================
-    
-    L_female <- rep(
-      0,
-      length(beta)
-    )
-    
-    names(L_female) <- beta_names
-    
-    L_female[
-      "norm.sXBP1"
-    ] <- 1
-    
-    
-    female_test <- tryCatch(
-      
-      lmerTest::contest1D(
-        fit,
-        L = L_female,
-        ddf = "Satterthwaite"
-      ),
-      
-      error = function(e) NULL
-    )
-    
-    
-    # ========================================================
-    # 10. MALE SLOPE TEST
-    #
-    # male slope =
-    # norm.sXBP1 +
-    # norm.sXBP1:sexmale
-    # ========================================================
-    
-    L_male <- rep(
-      0,
-      length(beta)
-    )
-    
-    names(L_male) <- beta_names
-    
-    L_male[
-      "norm.sXBP1"
-    ] <- 1
-    
-    L_male[
-      interaction_name
-    ] <- 1
-    
-    
-    male_test <- tryCatch(
-      
-      lmerTest::contest1D(
-        fit,
-        L = L_male,
-        ddf = "Satterthwaite"
-      ),
-      
-      error = function(e) NULL
-    )
-    
-    
-    # ========================================================
-    # 11. SEX DIFFERENCE TEST
-    #
-    # H0:
-    # male slope - female slope = 0
-    # ========================================================
-    
-    L_difference <- rep(
-      0,
-      length(beta)
-    )
-    
-    names(L_difference) <- beta_names
-    
-    L_difference[
-      interaction_name
-    ] <- 1
-    
-    
-    difference_test <- tryCatch(
-      
-      lmerTest::contest1D(
-        fit,
-        L = L_difference,
-        ddf = "Satterthwaite"
-      ),
-      
-      error = function(e) NULL
-    )
-    
-    
-    # ========================================================
-    # 12. Extract statistics
-    # ========================================================
-    
-    female_SE <- if (!is.null(female_test)) {
-      female_test[["Std. Error"]][1]
-    } else {
-      NA_real_
-    }
-    
-    
-    female_p <- if (!is.null(female_test)) {
-      female_test[["Pr(>|t|)"]][1]
-    } else {
-      NA_real_
-    }
-    
-    
-    male_SE <- if (!is.null(male_test)) {
-      male_test[["Std. Error"]][1]
-    } else {
-      NA_real_
-    }
-    
-    
-    male_p <- if (!is.null(male_test)) {
-      male_test[["Pr(>|t|)"]][1]
-    } else {
-      NA_real_
-    }
-    
-    
-    interaction_SE <- if (!is.null(difference_test)) {
-      difference_test[["Std. Error"]][1]
-    } else {
-      NA_real_
-    }
-    
-    
-    interaction_p <- if (!is.null(difference_test)) {
-      difference_test[["Pr(>|t|)"]][1]
-    } else {
-      NA_real_
-    }
-    
-    
-    # ========================================================
-    # 13. Diagnostics
-    # ========================================================
-    
-    singular <- lme4::isSingular(
-      fit,
-      tol = 1e-4
-    )
-    
-    
-    convergence_warning <-
-      !is.null(
-        fit@optinfo$conv$lme4$messages
-      )
-    
-    
-    # ========================================================
-    # 14. Return
-    # ========================================================
-    
-    data.frame(
-      
-      gene = gene,
-      
-      female_slope =
-        female_slope,
-      
-      female_SE =
-        female_SE,
-      
-      female_p =
-        female_p,
-      
-      male_slope =
-        male_slope,
-      
-      male_SE =
-        male_SE,
-      
-      male_p =
-        male_p,
-      
-      male_minus_female =
-        delta,
-      
-      interaction_SE =
-        interaction_SE,
-      
-      interaction_p =
-        interaction_p,
-      
-      pct_expressed =
-        as.numeric(
-          pct_expressed[gene]
-        ),
-      
-      singular =
-        singular,
-      
-      convergence_warning =
-        convergence_warning,
-      
-      model_failed =
-        FALSE
-    )
-  }
-  
-  
-  # ==========================================================
-  # 15. RUN ALL GENES
-  # ==========================================================
-  
-  gene_indices <- seq_along(
-    genes_keep
-  )
-  
-  
-  # ----------------------------------------------------------
-  # Parallel
-  # ----------------------------------------------------------
-  
-  if (n_cores > 1) {
-    
-    result_list <- parallel::mclapply(
-      
-      gene_indices,
-      
-      fit_one_gene,
-      
-      mc.cores = n_cores
-    )
-    
-    
-  } else {
-    
-    # --------------------------------------------------------
-    # Serial
-    # --------------------------------------------------------
-    
-    result_list <- vector(
-      "list",
-      length(gene_indices)
-    )
-    
-    
-    for (i in gene_indices) {
-      
-      if (
-        i == 1 ||
-        i %% verbose_every == 0
-      ) {
-        
-        cat(
-          "Processing gene",
-          i,
-          "of",
-          length(gene_indices),
-          "\n"
-        )
-      }
-      
-      
-      result_list[[i]] <-
-        fit_one_gene(i)
-    }
-  }
-  
-  
-  # ==========================================================
-  # 16. Combine
-  # ==========================================================
-  
-  results <- bind_rows(
-    result_list
-  )
-  
-  
-  # ==========================================================
-  # 17. FDR correction
-  # ==========================================================
-  
-  results <- results |>
-    mutate(
-      
-      female_FDR =
-        p.adjust(
-          female_p,
-          method = "BH"
-        ),
-      
-      male_FDR =
-        p.adjust(
-          male_p,
-          method = "BH"
-        ),
-      
-      interaction_FDR =
-        p.adjust(
-          interaction_p,
-          method = "BH"
-        ),
-      
-      quantile_cutoff =
-        quantile_cutoff,
-      
-      sXBP1_cutoff =
-        sx_cutoff,
-      
-      n_cells =
-        nrow(meta_high),
-      
-      n_donors =
-        nlevels(
-          meta_high$donor_model
-        )
-    )
-  
-  
-  return(results)
-}		
+# -------------------------------------------------------------------------------------
+# 3-4. Donor-level slopes (cell-weighted mean of the donor's samples), global-shift removal
+# -------------------------------------------------------------------------------------
+donor_info <- unique(meta[meta$condition %in% cfg$conditions, c("donor", "sex")])
+donor_info <- donor_info[order(donor_info$sex, donor_info$donor), ]
+D <- sapply(as.character(donor_info$donor), function(dn) {
+  s <- Filter(function(z) z$donor == dn, slopes); w <- sapply(s, `[[`, "n")
+  drop(sapply(s, `[[`, "b") %*% w) / sum(w)
+})
+rownames(D) <- genes
+D <- apply(D, 2, function(v) v - ave(v, det_bin, FUN = median))      # highly expressed genes shift as a group
+D <- D[!rownames(D) %in% EXCLUDE, ]
 
+# -------------------------------------------------------------------------------------
+# 5. Donor-level moderated t-tests: shared association and sex difference
+# -------------------------------------------------------------------------------------
+male <- as.integer(donor_info$sex == "male")
+design <- cbind(shared = 1, male_minus_female = male - mean(male))
+fit <- eBayes(lmFit(D, design))
+sh <- topTable(fit, coef = "shared", number = Inf, sort.by = "none")
+sx <- topTable(fit, coef = "male_minus_female", number = Inf, sort.by = "none")
+res <- data.frame(gene = rownames(D), female_slope = rowMeans(D[, male == 0]), male_slope = rowMeans(D[, male == 1]),
+                  shared = sh$logFC, t_shared = sh$t, FDR_shared = sh$adj.P.Val,
+                  male_minus_female = sx$logFC, t_sex = sx$t, p_sex = sx$P.Value, FDR_sex = sx$adj.P.Val, D, check.names = FALSE)
+res$group <- ifelse(res$FDR_shared < cfg$fdr, ifelse(res$shared > 0, "rises with sXBP1", "falls with sXBP1"), "not significant")
+write.csv(res, file.path(cfg$out_dir, "panel_a_gene_slopes.csv"), row.names = FALSE)
 
-# run transcriptome-wide
-
-
-result_q50 <- run_high_sXBP1_mixed(
-  seu = Beta,
-  quantile_cutoff = 0.50,
-  min_pct = 0.05,
-  n_cores = 8
+# -------------------------------------------------------------------------------------
+# 6. Agreement statistics
+# -------------------------------------------------------------------------------------
+sig <- res$FDR_shared < cfg$fdr
+pa_slope <- function(x, y) { e <- eigen(cov(cbind(x, y)))$vectors[, 1]; e[2] / e[1] }   # principal-axis slope
+stats <- list(
+  donors          = sprintf("%d female, %d male", sum(male == 0), sum(male == 1)),
+  genes_tested    = nrow(res),
+  sig_genes       = sum(sig),
+  sig_up          = sum(sig & res$shared > 0),
+  sig_down        = sum(sig & res$shared < 0),
+  pct_same_sign   = 100 * mean(sign(res$female_slope[sig]) == sign(res$male_slope[sig])),
+  r_sig           = cor(res$female_slope[sig], res$male_slope[sig]),
+  r_all           = cor(res$female_slope, res$male_slope),
+  axis_slope_all  = pa_slope(res$female_slope, res$male_slope),
+  sex_diff_fdr05  = sum(res$FDR_sex < 0.05),
+  sex_diff_fdr10  = sum(res$FDR_sex < 0.10)
 )
 
 
-
-## plotting, scatter plot
-library(dplyr)
-library(ggplot2)
-library(ggrepel)
-library(ggnewscale)
-
-# ============================================================
-# 1. Prepare plotting data
-# ============================================================
-
-plot_df <- result_q50 |>
-  filter(
-    !is.na(gene),
-    !is.na(female_slope),
-    !is.na(male_slope),
-    !is.na(male_minus_female),
-    !is.na(interaction_FDR)
-  ) |>
-  mutate(
-    direction = case_when(
-      interaction_FDR < 0.05 & male_minus_female < 0 ~ "Female",
-      interaction_FDR < 0.05 & male_minus_female > 0 ~ "Male",
-      TRUE ~ "Not significant"
-    )
-  )
+# -------------------------------------------------------------------------------------
+# 7. Plot
+# -------------------------------------------------------------------------------------
+cols <- c("rises with sXBP1" = "#C0392B", "falls with sXBP1" = "#2C6FB7", "not significant" = "grey85")
+lims <- c(-0.16, 0.13)
+lab <- res[res$gene %in% cfg$label_genes, ]
+note <- ""
+p <- ggplot(res, aes(female_slope, male_slope)) +
+  geom_point(data = res[!sig, ], colour = "grey85", size = 0.3) +
+  geom_point(data = res[sig, ], aes(colour = group), size = 0.5, alpha = 0.8) +
+  geom_abline(linetype = "dashed", linewidth = 0.3) + geom_hline(yintercept = 0, linewidth = 0.2) + geom_vline(xintercept = 0, linewidth = 0.2) +
+  geom_text_repel(data = lab, aes(label = gene), size = 2.3, fontface = "italic", min.segment.length = 0, segment.size = 0.2, max.overlaps = Inf) +
+  annotate("text", x = lims[1], y = lims[2], hjust = 0, vjust = 1, size = 2.2, lineheight = 0.95, label = note) +
+  scale_colour_manual(values = cols, name = sprintf("FDR < %.2f", cfg$fdr)) +
+  coord_equal(xlim = lims, ylim = lims) +
+  labs(x = "Female slope (mean of 3 donors)", y = "Male slope (mean of 3 donors)",
+       title = "a  The sXBP1 programme is shared\nbetween sexes (GoT, beta cells)") +
+  theme_classic(base_size = 8) +
+  theme(plot.title = element_text(face = "bold", size = 8.5), legend.position = c(0.82, 0.12), legend.key.size = unit(3, "mm"),
+        legend.title = element_text(size = 6.5), legend.text = element_text(size = 6.5), axis.text = element_text(colour = "black"))
+ggsave(file.path(cfg$out_dir, "panel_a_shared_programme.pdf"), p, width = 3.4, height = 3.4)
+ggsave(file.path(cfg$out_dir, "panel_a_shared_programme.png"), p, width = 3.4, height = 3.4, dpi = 300)
+cat("written to", normalizePath(cfg$out_dir), "\n")
 
 
-# ============================================================
-# 2. Significant genes only for top-difference labels
-# ============================================================
 
-sig_df <- plot_df |>
-  filter(direction != "Not significant")
+		   
+## =====================================================================================
+## Panel b: UPR and associated programmes rise, stimulus-secretion coupling falls with sXBP1,
+##          in both sexes
+##
+## Input : the gene table from panel_a_shared_programme.R (panel_a/panel_a_gene_slopes.csv),
+##         which holds each donor's corrected slope for every gene
+## Steps
+##   1. Gene sets: MSigDB Hallmark, Reactome, GO BP/CC/MF (via msigdbr, or a CSV)
+##   2. Programme score per donor = mean slope of its member genes
+##      (sets of 10-500 tested genes; the four GO UPR/ISR sets are kept with >= 5 genes)
+##   3. Donor-level limma: shared association (mean of 6 donors) and male - female difference;
+##      Benjamini-Hochberg FDR within each collection (Hallmark, Reactome, GO BP, GO CC, GO MF)
+##   4. Dumbbell plot of the selected programmes, grouped by theme: female and male mean slopes
+##      (% change in expression per SD of sXBP1), donors as faint dots, shared FDR as stars
+##
+## Requirements: limma, ggplot2; msigdbr (optional if you supply cfg$gene_sets_csv)
+## =====================================================================================
+suppressPackageStartupMessages({ library(limma); library(ggplot2) })
 
-
-# ============================================================
-# 3. Top 10 genes with Female > Male slope difference
-# ============================================================
-
-top_female_diff <- sig_df |>
-  filter(direction == "Female") |>
-  arrange(male_minus_female) |>
-  slice_head(n = 10)
-
-
-# ============================================================
-# 4. Top 10 genes with Male > Female slope difference
-# ============================================================
-
-top_male_diff <- sig_df |>
-  filter(direction == "Male") |>
-  arrange(desc(male_minus_female)) |>
-  slice_head(n = 10)
-
-
-# ============================================================
-# 5. Gene with strongest POSITIVE slope overall
-#
-# Selects the gene with the largest positive slope
-# in either females or males
-# ============================================================
-
-top_positive_gene <- plot_df |>
-  mutate(
-    max_positive_slope = pmax(
-      female_slope,
-      male_slope,
-      na.rm = TRUE
-    )
-  ) |>
-  arrange(desc(max_positive_slope)) |>
-  slice(1)
-
-top_positive_gene
-
-
-# ============================================================
-# 6. Combine colored labels
-#
-# Remove top_positive_gene so it is not labeled twice
-# ============================================================
-
-label_genes <- bind_rows(
-  top_female_diff,
-  top_male_diff
-) |>
-  distinct(gene, .keep_all = TRUE) |>
-  filter(gene != top_positive_gene$gene)
-
-
-# ============================================================
-# 7. Set identical x/y limits
-# ============================================================
-
-lims <- range(
-  c(
-    plot_df$female_slope,
-    plot_df$male_slope
-  ),
-  na.rm = TRUE
+cfg <- list(
+  gene_slopes   = "panel_a/panel_a_gene_slopes.csv",
+  donor_sex     = c(HP23166 = "female", SAMN36705973 = "female", SAMN36823227 = "female",
+                    SAMN35848421 = "male", SAMN37871873 = "male", SAMN39523303 = "male"),
+  gene_sets_csv = NULL,             # optional: long table with columns collection, gs_name, gene (otherwise msigdbr)
+  programmes = list(                # set name = c(label, group); shown top to bottom
+    REACTOME_IRE1ALPHA_ACTIVATES_CHAPERONES      = c("IRE1alpha activates chaperones",   "UPR branches\n(Reactome)"),
+    REACTOME_PERK_REGULATES_GENE_EXPRESSION      = c("PERK regulates gene expression",    "UPR branches\n(Reactome)"),
+    REACTOME_ATF6_ATF6_ALPHA_ACTIVATES_CHAPERONES = c("ATF6 activates chaperones",       "UPR branches\n(Reactome)"),
+    HALLMARK_REACTIVE_OXYGEN_SPECIES_PATHWAY     = c("Antioxidant response",        "Proteostasis\nand redox"),
+    GOCC_PROTEASOME_COMPLEX                      = c("Proteasome",                  "Proteostasis\nand redox"),
+    GOBP_MITOCHONDRIAL_TRANSLATION               = c("Mitochondrial translation",   "Proteostasis\nand redox"),
+    GOCC_VOLTAGE_GATED_CALCIUM_CHANNEL_COMPLEX   = c("Voltage-gated Ca2+ channels", "Stimulus-\nsecretion\ncoupling"),
+    REACTOME_REGULATION_OF_INSULIN_SECRETION     = c("Regulation of insulin secretion", "Stimulus-\nsecretion\ncoupling"),
+    GOBP_REGULATION_OF_CAMP_PKA_SIGNAL_TRANSDUCTION   = c("cAMP-mediated signalling",    "Stimulus-\nsecretion\ncoupling"),
+    REACTOME_PKA_MEDIATED_PHOSPHORYLATION_OF_CREB = c("PKA-CREB signalling",        "Stimulus-\nsecretion\ncoupling"),
+    GOCC_PRESYNAPTIC_ACTIVE_ZONE                 = c("Exocytic active zone",        "Stimulus-\nsecretion\ncoupling")),
+  prespecified  = c("GOBP_INTEGRATED_STRESS_RESPONSE_SIGNALING", "GOBP_PERK_MEDIATED_UNFOLDED_PROTEIN_RESPONSE",
+                    "GOBP_IRE1_MEDIATED_UNFOLDED_PROTEIN_RESPONSE", "GOBP_ATF6_MEDIATED_UNFOLDED_PROTEIN_RESPONSE"),   # kept with >= 5 genes
+  out_dir       = "panel_b"
 )
+if (exists("cfg_override")) cfg <- modifyList(cfg, cfg_override)
+dir.create(cfg$out_dir, showWarnings = FALSE)
 
-# add 5% padding
-pad <- diff(lims) * 0.05
+# -------------------------------------------------------------------------------------
+# 1. Donor slopes and gene sets
+# -------------------------------------------------------------------------------------
+gt <- read.csv(cfg$gene_slopes, check.names = FALSE)
+donors <- names(cfg$donor_sex); stopifnot(all(donors %in% names(gt)))
+D <- as.matrix(gt[, donors]); rownames(D) <- gt$gene
+male <- as.integer(cfg$donor_sex[donors] == "male")
 
-lims <- c(
-  lims[1] - pad,
-  lims[2] + pad
-)
+get_gene_sets <- function() {
+  if (!is.null(cfg$gene_sets_csv)) { x <- read.csv(cfg$gene_sets_csv); return(split(x$gene, paste(x$collection, x$gs_name, sep = "|"))) }
+  if (!requireNamespace("msigdbr", quietly = TRUE)) stop("install msigdbr or provide cfg$gene_sets_csv")
+  new_api <- "collection" %in% names(formals(msigdbr::msigdbr))               # msigdbr >= 10 renamed its arguments
+  grab <- function(cat, sub = NULL) {
+    x <- if (new_api) msigdbr::msigdbr(species = "Homo sapiens", collection = cat, subcollection = sub)
+    else msigdbr::msigdbr(species = "Homo sapiens", category = cat, subcategory = sub)
+    split(x$gene_symbol, paste(ifelse(is.null(sub), "Hallmark", sub), x$gs_name, sep = "|"))
+  }
+  c(grab("H"), grab("C2", "CP:REACTOME"), grab("C5", "GO:BP"), grab("C5", "GO:CC"), grab("C5", "GO:MF"))
+}
+gene_sets <- get_gene_sets()
 
+# -------------------------------------------------------------------------------------
+# 2. Programme score per donor = mean slope of member genes
+# -------------------------------------------------------------------------------------
+keep <- sapply(names(gene_sets), function(s) { n <- length(intersect(gene_sets[[s]], rownames(D)))
+if (sub("^[^|]*\\|", "", s) %in% cfg$prespecified) n >= 5 else n >= 10 && n <= 500 })
+sets <- gene_sets[keep]
+S <- t(sapply(sets, function(g) colMeans(D[intersect(g, rownames(D)), , drop = FALSE])))
+n_genes <- sapply(sets, function(g) length(intersect(g, rownames(D))))
 
-# ============================================================
-# 8. Plot
-# ============================================================
+# -------------------------------------------------------------------------------------
+# 3. Donor-level limma: shared association and sex difference; BH within collection
+# -------------------------------------------------------------------------------------
+fit <- eBayes(lmFit(S, cbind(shared = 1, male_minus_female = male - mean(male))))
+sh <- topTable(fit, coef = "shared", number = Inf, sort.by = "none")
+sx <- topTable(fit, coef = "male_minus_female", number = Inf, sort.by = "none")
+collection <- sub("\\|.*", "", rownames(S))
+res <- data.frame(collection = collection, set = sub("^[^|]*\\|", "", rownames(S)), n_genes = n_genes,
+                  female_slope = rowMeans(S[, male == 0, drop = FALSE]), male_slope = rowMeans(S[, male == 1, drop = FALSE]),
+                  shared = sh$logFC, t_shared = sh$t, p_shared = sh$P.Value,
+                  FDR_shared = ave(sh$P.Value, collection, FUN = function(p) p.adjust(p, "BH")),
+                  male_minus_female = sx$logFC, t_sex = sx$t, p_sex = sx$P.Value,
+                  FDR_sex = ave(sx$P.Value, collection, FUN = function(p) p.adjust(p, "BH")),
+                  S, check.names = FALSE, row.names = NULL)
+write.csv(res, file.path(cfg$out_dir, "panel_b_all_programmes.csv"), row.names = FALSE)
+cat(sprintf("programmes tested: %d | FDR_shared < 0.05: %d | FDR_sex < 0.1: %d | p_sex < 0.05: %d\n",
+            nrow(res), sum(res$FDR_shared < 0.05), sum(res$FDR_sex < 0.1), sum(res$p_sex < 0.05)))
 
-p <- ggplot(
-  plot_df,
-  aes(
-    x = female_slope,
-    y = male_slope
-  )
-) +
-  
-  # ----------------------------------------------------------
-# All genes
-# ----------------------------------------------------------
-geom_point(
-  aes(color = direction),
-  size = 1.6,
-  alpha = 0.75
-) +
-  
-  scale_color_manual(
-    values = c(
-      "Female" = "#7FC97F",
-      "Male" = "#BEAED4",
-      "Not significant" = "grey80"
-    ),
-    name = NULL
-  ) +
-  
-  # ----------------------------------------------------------
-# Bigger dots for top 10 sex-difference genes
-# ----------------------------------------------------------
-geom_point(
-  data = label_genes,
-  aes(
-    x = female_slope,
-    y = male_slope,
-    color = direction
-  ),
-  size = 3.2,
-  alpha = 1
-) +
-  
-  # ----------------------------------------------------------
-# Strongest positive gene:
-# BLACK dot
-# ----------------------------------------------------------
-geom_point(
-  data = top_positive_gene,
-  aes(
-    x = female_slope,
-    y = male_slope
-  ),
-  color = "black",
-  size = 4,
-  alpha = 1
-) +
-  
-  # ----------------------------------------------------------
-# Reference lines
-# ----------------------------------------------------------
-geom_abline(
-  slope = 1,
-  intercept = 0,
-  linetype = "dashed",
-  linewidth = 0.5
-) +
-  
-  geom_hline(
-    yintercept = 0,
-    linewidth = 0.4
-  ) +
-  
-  geom_vline(
-    xintercept = 0,
-    linewidth = 0.4
-  ) +
-  
-  # ==========================================================
-# New color scale for text labels
-# ==========================================================
-ggnewscale::new_scale_color() +
-  
-  # ----------------------------------------------------------
-# Colored labels for top 10 in each direction
-# ----------------------------------------------------------
-geom_text_repel(
-  data = label_genes,
-  aes(
-    x = female_slope,
-    y = male_slope,
-    label = gene,
-    color = direction
-  ),
-  size = 6,
-  fontface = "bold",
-  max.overlaps = Inf,
-  box.padding = 0.5,
-  point.padding = 0.4,
-  min.segment.length = 0,
-  show.legend = FALSE
-) +
-  
-  scale_color_manual(
-    values = c(
-      "Female" = "#1B9E77",
-      "Male" = "#6A3D9A"
-    )
-  ) +
-  
-  # ----------------------------------------------------------
-# BLACK label for strongest positive gene
-# ----------------------------------------------------------
-geom_text_repel(
-  data = top_positive_gene,
-  aes(
-    x = female_slope,
-    y = male_slope,
-    label = gene
-  ),
-  color = "black",
-  size = 6,
-  fontface = "bold",
-  box.padding = 0.7,
-  point.padding = 0.5,
-  min.segment.length = 0,
-  max.overlaps = Inf,
-  show.legend = FALSE
-) +
-  
-  # ----------------------------------------------------------
-# Same X/Y limits and equal aspect ratio
-# ----------------------------------------------------------
-scale_x_continuous(
-  limits = lims
-) +
-  
-  scale_y_continuous(
-    limits = lims
-  ) +
-  
-  coord_equal() +
+# -------------------------------------------------------------------------------------
+# 4. Dumbbell plot (effect sizes, % change in expression per SD of sXBP1)
+# -------------------------------------------------------------------------------------
+pm <- do.call(rbind, cfg$programmes); colnames(pm) <- c("label", "group")
+sel <- res[match(rownames(pm), res$set), ]
+if (any(is.na(sel$set))) stop("programmes not found: ", paste(rownames(pm)[is.na(sel$set)], collapse = ", "))
+sel$label <- factor(pm[, "label"], levels = rev(pm[, "label"]))
+sel$group <- factor(pm[, "group"], levels = unique(pm[, "group"]))
+sel$stars <- as.character(cut(sel$FDR_shared, c(-Inf, 0.001, 0.01, 0.05, Inf), labels = c("***", "**", "*", "ns")))
+write.csv(sel, file.path(cfg$out_dir, "panel_b_selected_programmes.csv"), row.names = FALSE)
+print(data.frame(programme = pm[, "label"], female = round(100 * sel$female_slope, 2), male = round(100 * sel$male_slope, 2),
+                 FDR_shared = signif(sel$FDR_shared, 2), p_sex = round(sel$p_sex, 2)), row.names = FALSE)
+dd <- do.call(rbind, lapply(seq_len(nrow(sel)), function(i) data.frame(label = sel$label[i], group = sel$group[i], donor = donors,
+                                                                       sex = unname(cfg$donor_sex[donors]), value = 100 * unlist(sel[i, donors]))))
+xr <- range(c(100 * sel$female_slope, 100 * sel$male_slope, dd$value)); xs <- xr[2] + 0.08 * diff(xr)
+p <- ggplot(sel, aes(y = label)) +
+  geom_vline(xintercept = 0, linewidth = 0.3) +
+  geom_point(data = dd, aes(x = value, colour = sex), size =1.5, alpha = 0.35) +
+  geom_segment(aes(x = 100 * female_slope, xend = 100 * male_slope, yend = label), colour = "grey65", linewidth = 1.4) +
+  geom_point(aes(x = 100 * female_slope, colour = "female"), size = 3) +
+  geom_point(aes(x = 100 * male_slope, colour = "male"), size = 3) +
+  geom_text(aes(x = xs, label = stars), size = 2.4, hjust = 0) +
+  facet_grid(group ~ ., scales = "free_y", space = "free_y") +
+  scale_colour_manual(values = c(female = "#4DAF4A", male = "#8E7CC3"), name = NULL) +
+  scale_x_continuous(expand = expansion(mult = c(0.03, 0.12))) +
+  labs(x = "Change in expression per SD of sXBP1 (%)\nlarge: sex mean; small: donor; stars: shared FDR", y = NULL,
+       title = "b  UPR and associated programmes up, stimulus-secretion coupling down, in both sexes") +
+  theme_classic(base_size = 8) +
+  theme(plot.title = element_text(face = "bold", size = 8.5), plot.title.position = "plot", axis.text = element_text(colour = "black"),
+        strip.text.y = element_text(angle = 0, hjust = 0, face = "bold", size = 7), strip.background = element_rect(fill = "grey93", colour = NA),
+        panel.spacing.y = unit(2, "mm"), legend.position = "top", legend.key.size = unit(3, "mm"), legend.text = element_text(size = 7))
+h <- 1.3 + 0.19 * nrow(sel)
+ggsave(file.path(cfg$out_dir, "panel_b_programmes.pdf"), p, width = 5.2, height = h)
+ggsave(file.path(cfg$out_dir, "panel_b_programmes.png"), p, width = 5.2, height = h, dpi = 300)
+cat("written to", normalizePath(cfg$out_dir), "\n")
 
-  
-  labs(
-    x = "Female slope",
-    y = "Male slope"
-  ) +
-  
-  theme_classic(base_size = 14) +
-  theme(
-    axis.title = element_text(size = 20,face="bold"),
-    axis.text = element_text(size = 20, color = "black"),
-    axis.line = element_line(linewidth = 0.6, color = "black"),
-    axis.ticks = element_line(linewidth = 0.6, color = "black"),
-    legend.position = "top",
-    legend.justification = "right",
-    legend.title = element_blank(),
-    legend.text = element_text(size = 12),
-    plot.margin = margin(6, 6, 6, 6)
-  )
-p
 
 		  
 
