@@ -7,4 +7,5 @@ This repository hosts the codes to generate analysis and figures for Sex differe
 2. Integration and celltype calling: 02_Integration_celltype_calling.R
 3. Differential expression: 03_Differential_expression_pseudobulk.R
 4. Slingshot pseudotime analysis: 04_Pseudotime.R
-5. XBP1_GoT
+5. Bulk RNA-seq analysis: 05_Bulk_RNA_seq.R
+6. XBP1_GoT
