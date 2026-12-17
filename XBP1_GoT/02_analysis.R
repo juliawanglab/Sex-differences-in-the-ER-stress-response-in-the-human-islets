@@ -289,10 +289,9 @@ ggplot(meta.beta, aes(x = norm.sXBP1, y = norm.INS, color=sex)) +
 ##      sXBP1, adjusted for sequencing depth; sXBP1 is standardised within the sample,
 ##      so a slope is the change in log expression per SD of sXBP1
 ##   3. Per donor: cell-weighted average of its samples (0 h, 12 h, 48 h)
-##   4. Remove the global shift of highly expressed genes (median slope within detection deciles)
-##   5. Donor-level limma: shared association (average of the sexes) and male minus female
-##   6. Plot female vs male mean slopes; annotate agreement statistics
-##   7. Optional: the same comparison in bulk islets (thapsigargin time course, 12 donors)
+##   4. Donor-level limma: shared association (average of the sexes) and male minus female
+##   5. Plot female vs male mean slopes; annotate agreement statistics
+##   6. Optional: the same comparison in bulk islets (thapsigargin time course, 12 donors)
 ##
 ## Requirements: SeuratObject (or Seurat), Matrix, limma, ggplot2, ggrepel
 ## Input: a Seurat object of GoT beta cells with meta.data columns
@@ -307,7 +306,11 @@ cfg <- list(
   normalisation = "total",                    # "total" (standard: total UMIs) or "noINS" (non-INS UMIs)
   min_pct       = 0.10,                       # genes detected in >= 10% of beta cells
   fdr           = 0.05,
-  label_genes   = c("CEBPB", "EIF4EBP1", "DDIT4", "RIMS2", "NRXN1", "PAM"),
+  label_genes   = c("DDIT3","FTH1","GDF15","FTL","ARG2","HERPUD1","RNF187","HSPA5","SLC3A2","EIF1",
+ #                  "SQSTM1","TRIB3","TCEA1","DNAJB9","H2AFZ","UBC","UCHL1","TALDO1","PRDX1","OSTC",
+                    "FTX","AGBL4","MAML3","FAM155A","HDAC9","CCSER1","SNHG14","ZNF385D","RIMS2","TRPM3"
+#                  "ERO1B","GPHN","MTUS2","IMMP2L","MALAT1","GLIS3","MT-ND6","PLCXD3","MAGI2","PDE10A"
+ ),  # top 20 induced and repressed genes
   bulk_counts   = NULL,                       # optional: bulk count table (genes x samples "Donor_4h_Tg_1"), e.g. "reads.csv"
   bulk_sex      = NULL,                       # optional: table with columns Donor, Sex, e.g. "qPCR_sXBP1_INS_long_format.csv"
   out_dir       = "panel_a"
@@ -362,7 +365,7 @@ slopes <- lapply(split(rownames(tr), tr$sample), function(cells) {
 cat("samples:", length(slopes), "| normalisation:", cfg$normalisation, "\n")
 
 # -------------------------------------------------------------------------------------
-# 3-4. Donor-level slopes (cell-weighted mean of the donor's samples), global-shift removal
+# 3. Donor-level slopes (cell-weighted mean of the donor's samples)
 # -------------------------------------------------------------------------------------
 donor_info <- unique(meta[meta$condition %in% cfg$conditions, c("donor", "sex")])
 donor_info <- donor_info[order(donor_info$sex, donor_info$donor), ]
@@ -371,11 +374,10 @@ D <- sapply(as.character(donor_info$donor), function(dn) {
   drop(sapply(s, `[[`, "b") %*% w) / sum(w)
 })
 rownames(D) <- genes
-D <- apply(D, 2, function(v) v - ave(v, det_bin, FUN = median))      # highly expressed genes shift as a group
 D <- D[!rownames(D) %in% EXCLUDE, ]
 
 # -------------------------------------------------------------------------------------
-# 5. Donor-level moderated t-tests: shared association and sex difference
+# 4. Donor-level moderated t-tests: shared association and sex difference
 # -------------------------------------------------------------------------------------
 male <- as.integer(donor_info$sex == "male")
 design <- cbind(shared = 1, male_minus_female = male - mean(male))
@@ -389,7 +391,7 @@ res$group <- ifelse(res$FDR_shared < cfg$fdr, ifelse(res$shared > 0, "rises with
 write.csv(res, file.path(cfg$out_dir, "panel_a_gene_slopes.csv"), row.names = FALSE)
 
 # -------------------------------------------------------------------------------------
-# 6. Agreement statistics
+# 5. Agreement statistics
 # -------------------------------------------------------------------------------------
 sig <- res$FDR_shared < cfg$fdr
 pa_slope <- function(x, y) { e <- eigen(cov(cbind(x, y)))$vectors[, 1]; e[2] / e[1] }   # principal-axis slope
@@ -409,10 +411,10 @@ stats <- list(
 
 
 # -------------------------------------------------------------------------------------
-# 7. Plot
+# 6. Plot
 # -------------------------------------------------------------------------------------
 cols <- c("rises with sXBP1" = "#C0392B", "falls with sXBP1" = "#2C6FB7", "not significant" = "grey85")
-lims <- c(-0.16, 0.13)
+lims <- c(-0.16, 0.16)
 lab <- res[res$gene %in% cfg$label_genes, ]
 note <- ""
 p <- ggplot(res, aes(female_slope, male_slope)) +
@@ -428,13 +430,11 @@ p <- ggplot(res, aes(female_slope, male_slope)) +
   theme_classic(base_size = 8) +
   theme(plot.title = element_text(face = "bold", size = 8.5), legend.position = c(0.82, 0.12), legend.key.size = unit(3, "mm"),
         legend.title = element_text(size = 6.5), legend.text = element_text(size = 6.5), axis.text = element_text(colour = "black"))
-ggsave(file.path(cfg$out_dir, "panel_a_shared_programme.pdf"), p, width = 3.4, height = 3.4)
-ggsave(file.path(cfg$out_dir, "panel_a_shared_programme.png"), p, width = 3.4, height = 3.4, dpi = 300)
+ggsave(file.path(cfg$out_dir, "panel_a_shared_programme.pdf"), p, width = 5, height = 5)
 cat("written to", normalizePath(cfg$out_dir), "\n")
 
 
 
-		   
 ## =====================================================================================
 ## Panel b: UPR and associated programmes rise, stimulus-secretion coupling falls with sXBP1,
 ##          in both sexes
@@ -559,7 +559,6 @@ p <- ggplot(sel, aes(y = label)) +
         panel.spacing.y = unit(2, "mm"), legend.position = "top", legend.key.size = unit(3, "mm"), legend.text = element_text(size = 7))
 h <- 1.3 + 0.19 * nrow(sel)
 ggsave(file.path(cfg$out_dir, "panel_b_programmes.pdf"), p, width = 5.2, height = h)
-ggsave(file.path(cfg$out_dir, "panel_b_programmes.png"), p, width = 5.2, height = h, dpi = 300)
 cat("written to", normalizePath(cfg$out_dir), "\n")
 
 
